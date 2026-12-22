@@ -320,7 +320,8 @@ impl OverlayRenderer {
         let fb_w = self.width;
         let fb_h = self.height;
         let win_w = rect.width();
-        let corner_pad = 7; // Match Windows 11 rounded top corners
+        let corner_pad = 4; // Stay just inside Windows 11 rounded top corners
+        let taper_w = 22.0; // Smooth horizontal fade distance at both ends
         let x_start = (rect.left + corner_pad).max(0);
         let x_end = (rect.right - corner_pad).min(fb_w);
         if x_start >= x_end {
@@ -343,14 +344,22 @@ impl OverlayRenderer {
 
             // Smooth rounded taper near the left and right top corners
             let dist_edge = (rel_x - corner_pad).min(win_w - corner_pad - rel_x);
-            if dist_edge < 14 {
-                let t = (dist_edge as f32 / 14.0).clamp(0.0, 1.0);
-                h *= t * t * (3.0 - 2.0 * t);
-            }
+            let edge_fade = if (dist_edge as f32) < taper_w {
+                let t = (dist_edge as f32 / taper_w).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                h *= s;
+                s
+            } else {
+                1.0
+            };
 
-            if h < 0.4 {
+            if h <= 0.02 || edge_fade <= 0.01 {
                 continue;
             }
+
+            // Fade opacity smoothly as snow height shrinks to zero so there is never a hard step
+            let height_fade = (h / 1.2).clamp(0.0, 1.0);
+            let end_alpha = edge_fade * height_fade;
 
             // Draw snow column from (rect.top - h) down to (rect.top + 1)
             let top_f = rect.top as f32 - h;
@@ -376,15 +385,18 @@ impl OverlayRenderer {
                 let depth = ((py as f32 - top_f) / h.max(1.0)).clamp(0.0, 1.0);
                 let (r, g, b, base_a) = if py > rect.top {
                     // Subtle 1px contact lip overlapping the very top of the window
-                    (175u8, 198u8, 228u8, 175.0)
+                    (175u8, 198u8, 228u8, 175.0 * end_alpha)
                 } else {
                     let r = (244.0 - depth * 42.0) as u8;
                     let g = (249.0 - depth * 32.0) as u8;
                     let b = (255.0 - depth * 12.0) as u8;
-                    (r, g, b, 245.0)
+                    (r, g, b, 245.0 * end_alpha)
                 };
 
                 let sa = (cov * base_a) as u32;
+                if sa == 0 {
+                    continue;
+                }
                 let idx = (py as usize) * (fb_w as usize) + (px as usize);
                 buf[idx] = blend_straight_over_premul(buf[idx], b, g, r, sa);
             }

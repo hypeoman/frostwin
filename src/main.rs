@@ -6,9 +6,11 @@ mod renderer;
 mod rng;
 mod snow;
 mod tracker;
+mod updater;
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -34,17 +36,21 @@ use frost::FrostAtlas;
 use renderer::OverlayRenderer;
 use snow::SnowSystem;
 use tracker::collect_windows;
+use updater::Updater;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const ID_TRAY_SNOW: usize = 1001;
 const ID_TRAY_FROST: usize = 1002;
 const ID_TRAY_SHAKE: usize = 1003;
 const ID_TRAY_EXIT: usize = 1004;
+const ID_TRAY_AUTO_UPDATE: usize = 1005;
+const ID_TRAY_UPDATE_ACTION: usize = 1006;
 
 static SNOW_ENABLED: AtomicBool = AtomicBool::new(true);
 static FROST_ENABLED: AtomicBool = AtomicBool::new(true);
 static CLEAR_REQUESTED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static UPDATER: OnceLock<Updater> = OnceLock::new();
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -129,7 +135,10 @@ fn main() {
         let mut renderer = match OverlayRenderer::new(vw, vh) {
             Ok(r) => r,
             Err(_) => {
-                Shell_NotifyIconW(NIM_DELETE, &nid);
+                if let Some(u) = UPDATER.get() {
+            u.stop();
+        }
+        Shell_NotifyIconW(NIM_DELETE, &nid);
                 DestroyWindow(hwnd);
                 return;
             }
@@ -138,6 +147,8 @@ fn main() {
         let frost_atlas = FrostAtlas::generate();
         let flake_count = ((vw as usize * vh as usize) / 14_000).clamp(90, 280);
         let mut snow_sys = SnowSystem::new(vw, vh, flake_count);
+
+        let _ = UPDATER.set(Updater::new(true));
 
         let target_frame = Duration::from_millis(28); // ~35 FPS — smooth & very low CPU
         let idle_frame = Duration::from_millis(100);
@@ -221,6 +232,9 @@ fn main() {
             }
         }
 
+        if let Some(u) = UPDATER.get() {
+            u.stop();
+        }
         Shell_NotifyIconW(NIM_DELETE, &nid);
         if !custom_icon.is_null() {
             DestroyIcon(custom_icon);
@@ -255,6 +269,20 @@ unsafe extern "system" fn wnd_proc(
                 }
                 ID_TRAY_SHAKE => {
                     CLEAR_REQUESTED.store(true, Ordering::Relaxed);
+                }
+                ID_TRAY_AUTO_UPDATE => {
+                    if let Some(u) = UPDATER.get() {
+                        u.toggle_auto();
+                    }
+                }
+                ID_TRAY_UPDATE_ACTION => {
+                    if let Some(u) = UPDATER.get() {
+                        if let Some(info) = u.available_update() {
+                            u.start_update(info);
+                        } else if !u.is_checking() {
+                            u.request_manual_check();
+                        }
+                    }
                 }
                 ID_TRAY_EXIT => {
                     RUNNING.store(false, Ordering::Relaxed);
@@ -294,6 +322,36 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     AppendMenuW(menu, MF_STRING | frost_flag, ID_TRAY_FROST, to_wide("Frost (Иней)").as_ptr());
     AppendMenuW(menu, MF_STRING, ID_TRAY_SHAKE, to_wide("Shake (Стряхнуть снег)").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+    if let Some(u) = UPDATER.get() {
+        let auto_flag = if u.is_auto_enabled() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING | auto_flag,
+            ID_TRAY_AUTO_UPDATE,
+            to_wide("Auto-update (Автообновление)").as_ptr(),
+        );
+
+        let action_label = if let Some(info) = u.available_update() {
+            format!("Update to v{} (Обновить)", info.version)
+        } else if u.is_checking() {
+            "Checking updates... (Проверка...)".to_string()
+        } else {
+            format!("Check updates (v{})", updater::CURRENT_VERSION)
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TRAY_UPDATE_ACTION,
+            to_wide(&action_label).as_ptr(),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    }
+
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, to_wide("Exit (Выход)").as_ptr());
 
     let mut pt = POINT { x: 0, y: 0 };
