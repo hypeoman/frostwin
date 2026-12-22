@@ -1,0 +1,64 @@
+# FrostWin
+
+A lightweight, native Windows desktop overlay written in Rust that brings falling snow, accumulating snowdrifts, and procedural frost crystals to your windows — without stealing focus or blocking mouse clicks.
+
+## Features
+
+- **Falling Snow** — Smooth, wind-affected snowfall rendered across your entire virtual screen (multi-monitor aware, Per-Monitor V2 DPI).
+- **Window Snowdrifts** — Snowflakes settle along the top edges of visible windows with Z-order occlusion awareness. Dragging a window shakes the accumulated snow off.
+- **Procedural Frost** — Delicate ice crystals gradually grow along window corners.
+- **Click-Through & Non-Intrusive** — Uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` so it never intercepts clicks or steals keyboard focus.
+- **Tiny Footprint** — Zero runtime dependencies beyond standard Windows APIs (`windows-sys`), compiled with LTO and symbol stripping.
+
+## Preview
+
+![FrostWin preview](assets/preview.gif)
+
+## Controls
+
+Right-click the snowflake icon in the Windows system tray to access the menu:
+
+| Menu Item | Action |
+| --- | --- |
+| **Snow** | Toggle falling snow and snowdrifts |
+| **Frost** | Toggle procedural frost crystals on window corners |
+| **Shake** | Clear all current snowdrifts and frost immediately |
+| **Exit** | Close FrostWin |
+
+## Installation
+
+Download the latest release from the [Releases](https://github.com/hypeoman/frostwin/releases) page:
+
+- **Installer (`frostwin-<version>-x64-setup.exe`)** — Standard Windows installer with optional desktop shortcut and launch-on-startup toggle.
+- **Portable (`frostwin-<version>-x64-portable.zip`)** — Extract anywhere and run `frostwin.exe`. No installation required.
+
+SHA-256 checksums are included in `SHA256SUMS.txt` with every release.
+
+## Building from Source
+
+### Prerequisites
+
+- Windows 10 / 11 (x64)
+- [Rust](https://rustup.rs/) (stable toolchain)
+
+### Build & Run
+
+```powershell
+cargo build --release
+.\target\release\frostwin.exe
+```
+
+## Releases (CI/CD)
+
+This repository includes a GitHub Actions workflow (`.github/workflows/release.yml`) that automatically builds both the portable `.zip` archive and the Inno Setup installer whenever a version tag (`v*`) is pushed:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+You can also trigger a build manually from the **Actions** tab using `workflow_dispatch`.
+
+## License
+
+FrostWin is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See the [LICENSE](LICENSE) file for the full text.

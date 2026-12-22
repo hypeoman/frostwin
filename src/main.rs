@@ -1,0 +1,304 @@
+#![windows_subsystem = "windows"]
+
+mod frost;
+mod icon;
+mod renderer;
+mod rng;
+mod snow;
+mod tracker;
+
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics, LoadIconW, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, HWND_TOPMOST, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+};
+
+use frost::FrostAtlas;
+use renderer::OverlayRenderer;
+use snow::SnowSystem;
+use tracker::collect_windows;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const ID_TRAY_SNOW: usize = 1001;
+const ID_TRAY_FROST: usize = 1002;
+const ID_TRAY_SHAKE: usize = 1003;
+const ID_TRAY_EXIT: usize = 1004;
+
+static SNOW_ENABLED: AtomicBool = AtomicBool::new(true);
+static FROST_ENABLED: AtomicBool = AtomicBool::new(true);
+static CLEAR_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn main() {
+    unsafe {
+        // Per-Monitor V2 DPI awareness so window rects match physical pixels 1:1
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+
+        let hinstance = GetModuleHandleW(ptr::null());
+        let class_name = to_wide("FrostWinOverlayClass");
+
+        let custom_icon = icon::create_snowflake_icon();
+        let tray_icon = if custom_icon.is_null() {
+            LoadIconW(ptr::null_mut(), IDI_APPLICATION)
+        } else {
+            custom_icon
+        };
+
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: tray_icon,
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+
+        if RegisterClassW(&wc) == 0 {
+            return;
+        }
+
+        let ex_style = WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE;
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            to_wide("FrostWin").as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            vx,
+            vy,
+            vw,
+            vh,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            ptr::null(),
+        );
+
+        if hwnd.is_null() {
+            return;
+        }
+
+        // Add system tray icon for easy toggle / exit
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = tray_icon;
+        let tip = to_wide("FrostWin — Snow & Frost on Windows (Right-click)");
+        for (i, &c) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
+            nid.szTip[i] = c;
+        }
+        Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let mut renderer = match OverlayRenderer::new(vw, vh) {
+            Ok(r) => r,
+            Err(_) => {
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                DestroyWindow(hwnd);
+                return;
+            }
+        };
+
+        let frost_atlas = FrostAtlas::generate();
+        let flake_count = ((vw as usize * vh as usize) / 14_000).clamp(90, 280);
+        let mut snow_sys = SnowSystem::new(vw, vh, flake_count);
+
+        let target_frame = Duration::from_millis(28); // ~35 FPS — smooth & very low CPU
+        let idle_frame = Duration::from_millis(100);
+        let mut last_tick = Instant::now();
+        let mut frame_counter: u64 = 0;
+        let mut overlay_hidden = false;
+
+        let mut msg: MSG = std::mem::zeroed();
+        while RUNNING.load(Ordering::Relaxed) {
+            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    RUNNING.store(false, Ordering::Relaxed);
+                    break;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if !RUNNING.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
+            last_tick = now;
+            frame_counter += 1;
+
+            if CLEAR_REQUESTED.swap(false, Ordering::Relaxed) {
+                snow_sys.clear_snow();
+            }
+
+            let snapshot = collect_windows(hwnd, vx, vy, vw, vh);
+
+            if snapshot.all_suppressed {
+                if !overlay_hidden {
+                    ShowWindow(hwnd, SW_HIDE);
+                    overlay_hidden = true;
+                }
+                let elapsed = now.elapsed();
+                if elapsed < idle_frame {
+                    std::thread::sleep(idle_frame - elapsed);
+                }
+                continue;
+            }
+
+            let snow_on = SNOW_ENABLED.load(Ordering::Relaxed);
+            let frost_on = FROST_ENABLED.load(Ordering::Relaxed);
+
+            snow_sys.update(dt, &snapshot.windows, snow_on);
+            renderer.render(
+                &snapshot.windows,
+                &snapshot.suppressed_rects,
+                &snow_sys,
+                &frost_atlas,
+                snow_on,
+                frost_on,
+            );
+            renderer.present(hwnd, vx, vy);
+
+            if overlay_hidden {
+                ShowWindow(hwnd, SW_SHOWNA);
+                overlay_hidden = false;
+            }
+
+            // Periodically re-assert topmost so newly opened elevated/normal windows stay below
+            // (skip when any monitor has a fullscreen/borderless app to avoid interfering with games)
+            if frame_counter % 90 == 0 && snapshot.suppressed_rects.is_empty() {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+
+            let elapsed = now.elapsed();
+            if elapsed < target_frame {
+                std::thread::sleep(target_frame - elapsed);
+            }
+        }
+
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        if !custom_icon.is_null() {
+            DestroyIcon(custom_icon);
+        }
+        DestroyWindow(hwnd);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            if lparam as u32 == WM_RBUTTONUP {
+                show_tray_menu(hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            match id {
+                ID_TRAY_SNOW => {
+                    let prev = SNOW_ENABLED.load(Ordering::Relaxed);
+                    SNOW_ENABLED.store(!prev, Ordering::Relaxed);
+                }
+                ID_TRAY_FROST => {
+                    let prev = FROST_ENABLED.load(Ordering::Relaxed);
+                    FROST_ENABLED.store(!prev, Ordering::Relaxed);
+                }
+                ID_TRAY_SHAKE => {
+                    CLEAR_REQUESTED.store(true, Ordering::Relaxed);
+                }
+                ID_TRAY_EXIT => {
+                    RUNNING.store(false, Ordering::Relaxed);
+                    PostQuitMessage(0);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            RUNNING.store(false, Ordering::Relaxed);
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+
+    let snow_flag = if SNOW_ENABLED.load(Ordering::Relaxed) {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let frost_flag = if FROST_ENABLED.load(Ordering::Relaxed) {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+
+    AppendMenuW(menu, MF_STRING | snow_flag, ID_TRAY_SNOW, to_wide("Snow (Снег)").as_ptr());
+    AppendMenuW(menu, MF_STRING | frost_flag, ID_TRAY_FROST, to_wide("Frost (Иней)").as_ptr());
+    AppendMenuW(menu, MF_STRING, ID_TRAY_SHAKE, to_wide("Shake (Стряхнуть снег)").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, to_wide("Exit (Выход)").as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+    DestroyMenu(menu);
+}
