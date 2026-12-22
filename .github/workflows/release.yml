@@ -70,10 +70,12 @@ jobs:
       - name: Generate SHA256 checksums
         shell: pwsh
         run: |
-          Get-ChildItem dist -File | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)"
-          } | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+          $files = Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' }
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($file.Name)"
+          }
+          $lines | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
