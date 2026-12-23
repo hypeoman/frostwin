@@ -22,8 +22,12 @@ Right-click the snowflake icon in the Windows system tray to access the menu:
 | --- | --- |
 | **Snow** | Toggle falling snow and snowdrifts |
 | **Frost** | Toggle procedural frost crystals on window corners |
-| **Shake** | Clear all current snowdrifts and frost immediately |
+| **Shake** | Clear all current snowdrifts immediately |
+| **Auto-update** | Toggle automatic background update checks (hourly) |
+| **Check updates** / **Update to vX.Y.Z** | Manually check for updates or download and install an available release |
 | **Exit** | Close FrostWin |
+
+Your **Snow**, **Frost**, and **Auto-update** choices are automatically saved to `%APPDATA%\FrostWin\settings.ini` and restored on restart.
 
 ## Installation
 
