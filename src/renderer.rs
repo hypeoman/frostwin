@@ -127,7 +127,7 @@ impl OverlayRenderer {
         }
     }
 
-    pub fn present(&self, hwnd: HWND, origin_x: i32, origin_y: i32) {
+    pub fn present(&self, hwnd: HWND, origin_x: i32, origin_y: i32) -> bool {
         let dst_pos = POINT {
             x: origin_x,
             y: origin_y,
@@ -145,10 +145,11 @@ impl OverlayRenderer {
         };
 
         unsafe {
-            let screen_dc = GetDC(ptr::null_mut());
+            // Pass NULL for hdcDst (default display format) to avoid acquiring/releasing
+            // the global desktop screen DC every frame while DWM is compositing.
             UpdateLayeredWindow(
                 hwnd,
-                screen_dc,
+                ptr::null_mut(),
                 &dst_pos,
                 &size,
                 self.mem_dc,
@@ -156,8 +157,7 @@ impl OverlayRenderer {
                 0,
                 &blend,
                 ULW_ALPHA,
-            );
-            ReleaseDC(ptr::null_mut(), screen_dc);
+            ) != 0
         }
     }
 

@@ -1,5 +1,8 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -9,7 +12,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, QUNS_ACCEPTS_NOTIFICATIONS, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowLongW,
@@ -57,12 +61,79 @@ pub struct TrackedWindow {
     pub rect: RectI,
 }
 
+#[derive(Clone, Default)]
 pub struct WindowSnapshot {
     pub windows: Vec<TrackedWindow>,
     /// Monitor rectangles (in overlay-local coordinates) where snow & frost must be hidden.
     pub suppressed_rects: Vec<RectI>,
     /// True when every display monitor is suppressed.
     pub all_suppressed: bool,
+}
+
+/// Polls `SHQueryUserNotificationState` on a low-frequency background thread (1 Hz)
+/// so synchronous Shell/Explorer IPC can never block the overlay UI thread or
+/// saturate `explorer.exe`.
+pub struct NotificationStateMonitor {
+    state: Arc<AtomicI32>,
+    paused: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+}
+
+impl NotificationStateMonitor {
+    pub fn new() -> Self {
+        let state = Arc::new(AtomicI32::new(QUNS_ACCEPTS_NOTIFICATIONS));
+        let paused = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let s = Arc::clone(&state);
+        let p = Arc::clone(&paused);
+        let r = Arc::clone(&running);
+
+        std::thread::spawn(move || {
+            while r.load(Ordering::Relaxed) {
+                if !p.load(Ordering::Relaxed) {
+                    let mut quns = QUNS_ACCEPTS_NOTIFICATIONS;
+                    let hr = unsafe { SHQueryUserNotificationState(&mut quns) };
+                    if hr == 0 {
+                        s.store(quns, Ordering::Relaxed);
+                    }
+                }
+                // Sleep in short slices so shutdown is responsive
+                for _ in 0..10 {
+                    if !r.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+
+        Self {
+            state,
+            paused,
+            running,
+        }
+    }
+
+    #[inline]
+    pub fn state(&self) -> i32 {
+        self.state.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for NotificationStateMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct MonitorEntry {
@@ -97,6 +168,7 @@ pub fn collect_windows(
     origin_y: i32,
     screen_w: i32,
     screen_h: i32,
+    quns: i32,
 ) -> WindowSnapshot {
     let mut mon_ctx = MonitorEnumCtx {
         origin_x,
@@ -126,30 +198,27 @@ pub fn collect_windows(
     unsafe {
         EnumWindows(Some(enum_proc), (&mut ctx as *mut EnumCtx) as LPARAM);
 
-        // Also check Windows shell notification state to reliably catch exclusive
-        // Direct3D/Vulkan fullscreen games and presentation mode.
+        // Apply cached Windows shell notification state to catch exclusive
+        // Direct3D/Vulkan fullscreen games and presentation mode without blocking on Explorer.
         // Note: QUNS_BUSY is intentionally ignored because it fires even for normal
         // foreground windows on another monitor when any fullscreen/busy app exists.
-        let mut quns = 0i32;
-        if SHQueryUserNotificationState(&mut quns) == 0 {
-            let is_d3d_or_pres =
-                quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE;
-            if is_d3d_or_pres {
-                let fg = GetForegroundWindow();
-                let mut matched = false;
-                if !fg.is_null() && fg != self_hwnd && !is_shell_or_desktop_window(fg) {
-                    let fg_hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                    for mon in &mut ctx.monitors {
-                        if mon.hmon == fg_hmon {
-                            mon.suppressed = true;
-                            matched = true;
-                        }
+        let is_d3d_or_pres =
+            quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE;
+        if is_d3d_or_pres {
+            let fg = GetForegroundWindow();
+            let mut matched = false;
+            if !fg.is_null() && fg != self_hwnd && !is_shell_or_desktop_window(fg) {
+                let fg_hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                for mon in &mut ctx.monitors {
+                    if mon.hmon == fg_hmon {
+                        mon.suppressed = true;
+                        matched = true;
                     }
                 }
-                if !matched {
-                    for mon in &mut ctx.monitors {
-                        mon.suppressed = true;
-                    }
+            }
+            if !matched {
+                for mon in &mut ctx.monitors {
+                    mon.suppressed = true;
                 }
             }
         }
@@ -218,30 +287,47 @@ fn covers_rect(window: &RECT, target: &RECT, tol: i32) -> bool {
         && window.bottom >= target.bottom - tol
 }
 
-unsafe fn is_shell_or_desktop_window(hwnd: HWND) -> bool {
+#[inline]
+fn utf16_eq_ascii(wide: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    if wide.len() != bytes.len() {
+        return false;
+    }
+    for (&w, &b) in wide.iter().zip(bytes.iter()) {
+        if w != b as u16 {
+            return false;
+        }
+    }
+    true
+}
+
+const SHELL_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "Windows.UI.Core.CoreWindow",
+    "ApplicationFrameInputSinkWindow",
+    "ForegroundStaging",
+    "EdgeUiInputTopWndClass",
+    "MultitaskingViewFrame",
+    "TaskListThumbnailWnd",
+    "Shell_InputSwitchTopLevelWindow",
+    "ImmersiveLauncher",
+    "Windows.UI.Composition.DesktopWindowContentBridge",
+    "XamlExplorerHostIslandWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+];
+
+pub unsafe fn is_shell_or_desktop_window(hwnd: HWND) -> bool {
     let mut class_buf = [0u16; 128];
     let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
     if len <= 0 {
         return false;
     }
-    let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
-    matches!(
-        class_name.as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "NotifyIconOverflowWindow"
-            | "Windows.UI.Core.CoreWindow"
-            | "ApplicationFrameInputSinkWindow"
-            | "ForegroundStaging"
-            | "EdgeUiInputTopWndClass"
-            | "MultitaskingViewFrame"
-            | "TaskListThumbnailWnd"
-            | "Shell_InputSwitchTopLevelWindow"
-            | "ImmersiveLauncher"
-            | "Windows.UI.Composition.DesktopWindowContentBridge"
-    )
+    let slice = &class_buf[..len as usize];
+    SHELL_CLASSES.iter().any(|&name| utf16_eq_ascii(slice, name))
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -255,24 +341,36 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return 1;
     }
 
-    // Skip cloaked UWP / virtual desktop windows
-    let mut cloaked: u32 = 0;
-    let hr = DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED as u32,
-        (&mut cloaked as *mut u32) as *mut c_void,
-        std::mem::size_of::<u32>() as u32,
-    );
-    if hr == 0 && cloaked != 0 {
-        return 1;
-    }
-
+    // Cheap local style checks BEFORE any cross-process DWM ALPC calls
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     if (ex_style & WS_EX_TOOLWINDOW) != 0
         || (ex_style & WS_EX_NOACTIVATE) != 0
         || (ex_style & WS_EX_TRANSPARENT) != 0
     {
         return 1;
+    }
+
+    // Raw window bounds check BEFORE DWM calls — filters out tiny/off-screen helper windows
+    let mut win_rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let has_win_rect = GetWindowRect(hwnd, &mut win_rect) != 0;
+    if has_win_rect {
+        let rw = win_rect.right - win_rect.left;
+        let rh = win_rect.bottom - win_rect.top;
+        if rw < 140 || rh < 80 {
+            return 1;
+        }
+        let local_l = win_rect.left - ctx.origin_x;
+        let local_t = win_rect.top - ctx.origin_y;
+        let local_r = win_rect.right - ctx.origin_x;
+        let local_b = win_rect.bottom - ctx.origin_y;
+        if local_r <= 0 || local_b <= 0 || local_l >= ctx.screen_w || local_t >= ctx.screen_h {
+            return 1;
+        }
     }
 
     // Skip completely invisible layered helper windows (alpha == 0)
@@ -287,19 +385,22 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         }
     }
 
-    // Skip shell/desktop/taskbar/system overlays
+    // Skip shell/desktop/taskbar/system overlays (zero-allocation check)
     if is_shell_or_desktop_window(hwnd) {
         return 1;
     }
 
-    // Raw window bounds (used together with DWM bounds to detect fullscreen/borderless)
-    let mut win_rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let has_win_rect = GetWindowRect(hwnd, &mut win_rect) != 0;
+    // Only real candidate windows reach DWM ALPC queries
+    let mut cloaked: u32 = 0;
+    let hr = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloaked as *mut u32) as *mut c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+    if hr == 0 && cloaked != 0 {
+        return 1;
+    }
 
     // Visible DWM extended frame bounds (excludes invisible resize borders)
     let mut ext_rect = win_rect;

@@ -63,6 +63,18 @@ impl SnowSystem {
         }
     }
 
+    pub fn resize(&mut self, width: i32, height: i32, flake_count: usize) {
+        self.width = width;
+        self.height = height;
+        self.drifts.clear();
+        self.flakes.clear();
+        self.flakes.reserve(flake_count);
+        for _ in 0..flake_count {
+            self.flakes
+                .push(spawn_flake(&mut self.rng, width as f32, height as f32, true));
+        }
+    }
+
     pub fn update(&mut self, dt: f32, windows: &[TrackedWindow], snow_enabled: bool) {
         self.frame += 1;
         self.time += dt;
