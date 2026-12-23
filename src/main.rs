@@ -4,6 +4,7 @@ mod frost;
 mod icon;
 mod renderer;
 mod rng;
+mod settings;
 mod snow;
 mod tracker;
 mod updater;
@@ -56,8 +57,21 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn save_settings() {
+    settings::Settings {
+        snow: SNOW_ENABLED.load(Ordering::Relaxed),
+        frost: FROST_ENABLED.load(Ordering::Relaxed),
+        auto_update: UPDATER.get().map(|u| u.is_auto_enabled()).unwrap_or(true),
+    }
+    .save();
+}
+
 fn main() {
     unsafe {
+        let cfg = settings::Settings::load();
+        SNOW_ENABLED.store(cfg.snow, Ordering::Relaxed);
+        FROST_ENABLED.store(cfg.frost, Ordering::Relaxed);
+
         // Per-Monitor V2 DPI awareness so window rects match physical pixels 1:1
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -148,7 +162,7 @@ fn main() {
         let flake_count = ((vw as usize * vh as usize) / 14_000).clamp(90, 280);
         let mut snow_sys = SnowSystem::new(vw, vh, flake_count);
 
-        let _ = UPDATER.set(Updater::new(true));
+        let _ = UPDATER.set(Updater::new(cfg.auto_update));
 
         let target_frame = Duration::from_millis(28); // ~35 FPS — smooth & very low CPU
         let idle_frame = Duration::from_millis(100);
@@ -262,10 +276,12 @@ unsafe extern "system" fn wnd_proc(
                 ID_TRAY_SNOW => {
                     let prev = SNOW_ENABLED.load(Ordering::Relaxed);
                     SNOW_ENABLED.store(!prev, Ordering::Relaxed);
+                    save_settings();
                 }
                 ID_TRAY_FROST => {
                     let prev = FROST_ENABLED.load(Ordering::Relaxed);
                     FROST_ENABLED.store(!prev, Ordering::Relaxed);
+                    save_settings();
                 }
                 ID_TRAY_SHAKE => {
                     CLEAR_REQUESTED.store(true, Ordering::Relaxed);
@@ -273,6 +289,7 @@ unsafe extern "system" fn wnd_proc(
                 ID_TRAY_AUTO_UPDATE => {
                     if let Some(u) = UPDATER.get() {
                         u.toggle_auto();
+                        save_settings();
                     }
                 }
                 ID_TRAY_UPDATE_ACTION => {
