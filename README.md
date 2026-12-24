@@ -29,6 +29,12 @@ Right-click the snowflake icon in the Windows system tray to access the menu:
 
 Your **Snow**, **Frost**, and **Auto-update** choices are automatically saved to `%APPDATA%\FrostWin\settings.ini` and restored on restart.
 
+## If the overlay stops responding
+
+FrostWin renders each active monitor separately. When Windows stops returning fresh window positions for 500 ms, the overlay disappears until tracking recovers. Rendering also pauses during session lock, sleep and display changes.
+
+If FrostWin's own message loop stalls for about four seconds, FrostWin exits to release its windows. Restart it from the Start menu or run `frostwin.exe` again. Check the modification time of `%LOCALAPPDATA%\FrostWin\last-stall.log` to see whether it matches the incident. This file records the last processing stage after a three-second stall, even if the app subsequently recovered.
+
 ## Installation
 
 Download the latest release from the [Releases](https://github.com/hypeoman/frostwin/releases) page:

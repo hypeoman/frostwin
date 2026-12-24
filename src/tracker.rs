@@ -1,8 +1,7 @@
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -21,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RectI {
     pub left: i32,
     pub top: i32,
@@ -38,6 +37,15 @@ impl RectI {
     #[inline]
     pub fn height(&self) -> i32 {
         self.bottom - self.top
+    }
+
+    pub fn relative_to(self, origin: RectI) -> Self {
+        Self {
+            left: self.left - origin.left,
+            top: self.top - origin.top,
+            right: self.right - origin.left,
+            bottom: self.bottom - origin.top,
+        }
     }
 
     #[inline]
@@ -61,78 +69,88 @@ pub struct TrackedWindow {
     pub rect: RectI,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct WindowSnapshot {
     pub windows: Vec<TrackedWindow>,
-    /// Monitor rectangles (in overlay-local coordinates) where snow & frost must be hidden.
-    pub suppressed_rects: Vec<RectI>,
-    /// True when every display monitor is suppressed.
-    pub all_suppressed: bool,
+    /// Only monitors where an overlay is allowed, relative to the virtual desktop.
+    pub visible_monitors: Vec<RectI>,
 }
 
-/// Polls `SHQueryUserNotificationState` on a low-frequency background thread (1 Hz)
-/// so synchronous Shell/Explorer IPC can never block the overlay UI thread or
-/// saturate `explorer.exe`.
-pub struct NotificationStateMonitor {
-    state: Arc<AtomicI32>,
-    paused: Arc<AtomicBool>,
-    running: Arc<AtomicBool>,
+const MAX_AGE: Duration = Duration::from_millis(500);
+const REFRESH: Duration = Duration::from_millis(64);
+const IDLE_REFRESH: Duration = Duration::from_millis(200);
+
+/// The UI never waits for a shell query, a DWM call or a thread join. Keep at most
+/// one scan in flight, including while changing displays or locking the session.
+pub struct WindowTracker {
+    requests: SyncSender<(Instant, RectI)>,
+    results: Receiver<(Instant, WindowSnapshot)>,
+    pending: bool,
+    valid_after: Instant,
+    latest: Option<(Instant, WindowSnapshot)>,
 }
 
-impl NotificationStateMonitor {
+impl WindowTracker {
     pub fn new() -> Self {
-        let state = Arc::new(AtomicI32::new(QUNS_ACCEPTS_NOTIFICATIONS));
-        let paused = Arc::new(AtomicBool::new(false));
-        let running = Arc::new(AtomicBool::new(true));
-
-        let s = Arc::clone(&state);
-        let p = Arc::clone(&paused);
-        let r = Arc::clone(&running);
-
+        let (requests, scans) = sync_channel::<(Instant, RectI)>(1);
+        let (results_tx, results) = sync_channel(1);
         std::thread::spawn(move || {
-            while r.load(Ordering::Relaxed) {
-                if !p.load(Ordering::Relaxed) {
-                    let mut quns = QUNS_ACCEPTS_NOTIFICATIONS;
-                    let hr = unsafe { SHQueryUserNotificationState(&mut quns) };
-                    if hr == 0 {
-                        s.store(quns, Ordering::Relaxed);
+            let mut quns = QUNS_ACCEPTS_NOTIFICATIONS;
+            let mut next_query = Instant::now();
+            while let Ok((started, desktop)) = scans.recv() {
+                if Instant::now() >= next_query {
+                    let mut state = QUNS_ACCEPTS_NOTIFICATIONS;
+                    if unsafe { SHQueryUserNotificationState(&mut state) } == 0 {
+                        quns = state;
                     }
+                    next_query = Instant::now() + Duration::from_secs(1);
                 }
-                // Sleep in short slices so shutdown is responsive
-                for _ in 0..10 {
-                    if !r.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                let snapshot = collect_windows(desktop, quns);
+                if results_tx.send((started, snapshot)).is_err() {
+                    break;
                 }
             }
         });
-
         Self {
-            state,
-            paused,
-            running,
+            requests,
+            results,
+            pending: false,
+            valid_after: Instant::now(),
+            latest: None,
         }
     }
 
-    #[inline]
-    pub fn state(&self) -> i32 {
-        self.state.load(Ordering::Relaxed)
+    pub fn reset(&mut self, now: Instant) {
+        self.latest = None;
+        self.valid_after = now;
     }
 
-    #[inline]
-    pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
-    }
-
-    pub fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
-    }
-}
-
-impl Drop for NotificationStateMonitor {
-    fn drop(&mut self) {
-        self.stop();
+    pub fn poll(&mut self, now: Instant, desktop: RectI) -> Option<&WindowSnapshot> {
+        if let Ok((started, snapshot)) = self.results.try_recv() {
+            self.pending = false;
+            if started >= self.valid_after {
+                self.latest = Some((started, snapshot));
+            }
+        }
+        let refresh_due = match &self.latest {
+            None => true,
+            Some((started, snapshot)) => {
+                let interval = if snapshot.visible_monitors.is_empty() {
+                    IDLE_REFRESH
+                } else {
+                    REFRESH
+                };
+                now.duration_since(*started) >= interval
+            }
+        };
+        if !self.pending && refresh_due {
+            self.pending = self.requests.try_send((now, desktop)).is_ok();
+        }
+        // Fail closed on a stalled worker. Never show snow over stale screen bounds.
+        self.latest
+            .as_ref()
+            .filter(|(started, _)| now.duration_since(*started) < MAX_AGE)
+            .map(|(_, snapshot)| snapshot)
     }
 }
 
@@ -151,7 +169,6 @@ struct MonitorEnumCtx {
 }
 
 struct EnumCtx {
-    self_hwnd: HWND,
     origin_x: i32,
     origin_y: i32,
     screen_w: i32,
@@ -162,14 +179,8 @@ struct EnumCtx {
 
 /// Enumerates visible top-level desktop windows in Z-order (front-to-back) and detects
 /// monitors occupied by fullscreen, borderless-fullscreen, or maximized applications/games.
-pub fn collect_windows(
-    self_hwnd: HWND,
-    origin_x: i32,
-    origin_y: i32,
-    screen_w: i32,
-    screen_h: i32,
-    quns: i32,
-) -> WindowSnapshot {
+fn collect_windows(desktop: RectI, quns: i32) -> WindowSnapshot {
+    let (origin_x, origin_y) = (desktop.left, desktop.top);
     let mut mon_ctx = MonitorEnumCtx {
         origin_x,
         origin_y,
@@ -177,37 +188,41 @@ pub fn collect_windows(
     };
 
     unsafe {
-        EnumDisplayMonitors(
+        if EnumDisplayMonitors(
             ptr::null_mut(),
             ptr::null(),
             Some(monitor_enum_proc),
             (&mut mon_ctx as *mut MonitorEnumCtx) as LPARAM,
-        );
+        ) == 0
+            || mon_ctx.monitors.is_empty()
+        {
+            return WindowSnapshot::default();
+        }
     }
 
     let mut ctx = EnumCtx {
-        self_hwnd,
         origin_x,
         origin_y,
-        screen_w,
-        screen_h,
+        screen_w: desktop.width(),
+        screen_h: desktop.height(),
         monitors: mon_ctx.monitors,
         out: Vec::with_capacity(24),
     };
 
     unsafe {
-        EnumWindows(Some(enum_proc), (&mut ctx as *mut EnumCtx) as LPARAM);
+        if EnumWindows(Some(enum_proc), (&mut ctx as *mut EnumCtx) as LPARAM) == 0 {
+            return WindowSnapshot::default();
+        }
 
         // Apply cached Windows shell notification state to catch exclusive
         // Direct3D/Vulkan fullscreen games and presentation mode without blocking on Explorer.
         // Note: QUNS_BUSY is intentionally ignored because it fires even for normal
         // foreground windows on another monitor when any fullscreen/busy app exists.
-        let is_d3d_or_pres =
-            quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE;
+        let is_d3d_or_pres = quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE;
         if is_d3d_or_pres {
             let fg = GetForegroundWindow();
             let mut matched = false;
-            if !fg.is_null() && fg != self_hwnd && !is_shell_or_desktop_window(fg) {
+            if !fg.is_null() && !is_shell_or_desktop_window(fg) {
                 let fg_hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
                 for mon in &mut ctx.monitors {
                     if mon.hmon == fg_hmon {
@@ -224,31 +239,24 @@ pub fn collect_windows(
         }
     }
 
-    let suppressed_rects: Vec<RectI> = ctx
+    let visible_monitors: Vec<_> = ctx
         .monitors
         .iter()
-        .filter(|m| m.suppressed)
+        .filter(|m| !m.suppressed)
         .map(|m| m.local_rect)
         .collect();
-
-    let all_suppressed =
-        !ctx.monitors.is_empty() && ctx.monitors.iter().all(|m| m.suppressed);
-
-    let windows = if all_suppressed {
-        Vec::new()
-    } else if suppressed_rects.is_empty() {
-        ctx.out
-    } else {
-        ctx.out
-            .into_iter()
-            .filter(|w| !suppressed_rects.iter().any(|s| w.rect.is_contained_in(s)))
-            .collect()
-    };
+    if visible_monitors.is_empty() {
+        return WindowSnapshot::default();
+    }
+    ctx.out.retain(|w| {
+        !ctx.monitors
+            .iter()
+            .any(|m| m.suppressed && w.rect.is_contained_in(&m.local_rect))
+    });
 
     WindowSnapshot {
-        windows,
-        suppressed_rects,
-        all_suppressed,
+        windows: ctx.out,
+        visible_monitors,
     }
 }
 
@@ -320,22 +328,20 @@ const SHELL_CLASSES: &[&str] = &[
     "TopLevelWindowForOverflowXamlIsland",
 ];
 
-pub unsafe fn is_shell_or_desktop_window(hwnd: HWND) -> bool {
+unsafe fn is_shell_or_desktop_window(hwnd: HWND) -> bool {
     let mut class_buf = [0u16; 128];
     let len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
     if len <= 0 {
         return false;
     }
     let slice = &class_buf[..len as usize];
-    SHELL_CLASSES.iter().any(|&name| utf16_eq_ascii(slice, name))
+    SHELL_CLASSES
+        .iter()
+        .any(|&name| utf16_eq_ascii(slice, name))
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam as *mut EnumCtx);
-
-    if hwnd == ctx.self_hwnd {
-        return 1;
-    }
 
     if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
         return 1;
@@ -465,4 +471,49 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     });
 
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_scan_expires_without_a_request_backlog_and_can_recover() {
+        let desktop = RectI {
+            left: -1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let start = Instant::now();
+        let (requests, scans) = sync_channel(1);
+        let (worker, results) = sync_channel(1);
+        let mut tracker = WindowTracker {
+            requests,
+            results,
+            pending: false,
+            valid_after: start,
+            latest: None,
+        };
+        let snapshot = || WindowSnapshot {
+            visible_monitors: vec![desktop.relative_to(desktop)],
+            ..Default::default()
+        };
+        assert!(tracker.poll(start, desktop).is_none());
+        assert_eq!(scans.try_recv().unwrap(), (start, desktop));
+        worker.send((start, snapshot())).unwrap();
+        assert!(tracker.poll(start + REFRESH, desktop).is_some());
+        let (blocked, _) = scans.try_recv().unwrap();
+        assert!(tracker.poll(start + MAX_AGE, desktop).is_none());
+        assert!(scans.try_recv().is_err());
+
+        // A result from before a display change must never revive the old layout.
+        let resumed = start + MAX_AGE;
+        tracker.reset(resumed);
+        worker.send((blocked, snapshot())).unwrap();
+        assert!(tracker.poll(resumed, desktop).is_none());
+        assert_eq!(scans.try_recv().unwrap(), (resumed, desktop));
+        worker.send((resumed, snapshot())).unwrap();
+        assert!(tracker.poll(resumed, desktop).is_some());
+    }
 }

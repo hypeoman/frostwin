@@ -8,6 +8,7 @@ mod settings;
 mod snow;
 mod tracker;
 mod updater;
+mod watchdog;
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -31,30 +32,26 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindow, LoadIconW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, GW_HWNDPREV, HWND_TOPMOST,
-    IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PBT_APMRESUMEAUTOMATIC,
+    DestroyWindow, DisableProcessWindowsGhosting, DispatchMessageW, GetCursorPos, GetSystemMetrics,
+    KillTimer, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
+    TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNA, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, WTS_CONSOLE_CONNECT,
-    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use frost::FrostAtlas;
-use renderer::OverlayRenderer;
+use renderer::Surface;
 use snow::SnowSystem;
-use tracker::{
-    collect_windows, is_shell_or_desktop_window, NotificationStateMonitor, WindowSnapshot,
-};
+use tracker::{RectI, WindowTracker};
 use updater::Updater;
 
+const MENU_TIMER: usize = 1;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 const ID_TRAY_SNOW: usize = 1001;
@@ -106,14 +103,31 @@ fn save_settings() {
     .save();
 }
 
-/// Sleeps up to `dur` while waking immediately if any Win32 message arrives,
-/// so top-level system broadcasts (`WM_DISPLAYCHANGE`, `WM_POWERBROADCAST`, etc.)
-/// are never stalled by the render loop.
-unsafe fn wait_for_frame(dur: Duration) {
-    let ms = dur.as_millis().min(u32::MAX as u128) as u32;
-    if ms > 0 {
-        MsgWaitForMultipleObjects(0, ptr::null(), 0, ms, QS_ALLINPUT);
+fn desktop_rect() -> RectI {
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        RectI {
+            left,
+            top,
+            right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
     }
+}
+
+fn frame_interval(monitors: &[RectI]) -> Duration {
+    // Limit full-bitmap traffic on high-resolution and multi-monitor desktops.
+    let pixels: u64 = monitors
+        .iter()
+        .map(|m| m.width() as u64 * m.height() as u64)
+        .sum();
+    Duration::from_millis(pixels.div_ceil(160_000).clamp(28, 100))
+}
+
+unsafe fn wait_for_frame(dur: Duration) {
+    let ms = dur.as_millis().clamp(1, 200) as u32;
+    MsgWaitForMultipleObjectsEx(0, ptr::null(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
 fn main() {
@@ -125,10 +139,12 @@ fn main() {
         // Per-Monitor V2 DPI awareness so window rects match physical pixels 1:1
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let mut vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
-        let mut vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        // A system ghost of a desktop-sized window can obscure the applications
+        // underneath. Our own watchdog handles a stalled message pump instead.
+        DisableProcessWindowsGhosting();
+        if !Surface::register_class() {
+            return;
+        }
 
         let hinstance = GetModuleHandleW(ptr::null());
         let class_name = to_wide("FrostWinOverlayClass");
@@ -165,21 +181,17 @@ fn main() {
             return;
         }
 
-        let ex_style = WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE;
-
+        // A permanently hidden controller owns the tray and receives broadcasts
+        // even when there are no active monitor surfaces.
         let hwnd = CreateWindowExW(
-            ex_style,
+            WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             to_wide("FrostWin").as_ptr(),
-            WS_POPUP | WS_VISIBLE,
-            vx,
-            vy,
-            vw,
-            vh,
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
             ptr::null_mut(),
             ptr::null_mut(),
             hinstance,
@@ -214,43 +226,32 @@ fn main() {
         for (i, &c) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = c;
         }
+        watchdog::start();
+        watchdog::pulse(watchdog::TRAY);
         Shell_NotifyIconW(NIM_ADD, &nid);
 
-        let mut renderer = match OverlayRenderer::new(vw, vh) {
-            Ok(r) => r,
-            Err(_) => {
-                if power_notify != 0 {
-                    UnregisterPowerSettingNotification(power_notify);
-                }
-                if wts_registered {
-                    WTSUnRegisterSessionNotification(hwnd);
-                }
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-                if !custom_icon.is_null() {
-                    DestroyIcon(custom_icon);
-                }
-                DestroyWindow(hwnd);
-                return;
-            }
-        };
-
-        let frost_atlas = FrostAtlas::generate();
-        let mut snow_sys = SnowSystem::new(vw, vh, calc_flake_count(vw, vh));
-        let quns_monitor = NotificationStateMonitor::new();
-
         let _ = UPDATER.set(Updater::new(cfg.auto_update));
-
-        let target_frame = Duration::from_millis(28); // ~35 FPS — smooth & very low CPU
-        let idle_frame = Duration::from_millis(200);
+        let frost_atlas = FrostAtlas::generate();
+        let mut desktop = desktop_rect();
+        let mut snow_sys = SnowSystem::new(
+            desktop.width(),
+            desktop.height(),
+            calc_flake_count(desktop.width(), desktop.height()),
+        );
+        let mut tracker = WindowTracker::new();
+        let mut surfaces = Vec::new();
         let mut last_tick = Instant::now();
-        let mut frame_counter: u64 = 0;
-        let mut overlay_hidden = false;
-        let mut cached_snapshot = WindowSnapshot::default();
-        let mut force_window_refresh = true;
-
+        let mut next_frame = last_tick;
+        let idle_frame = Duration::from_millis(200);
         let mut msg: MSG = std::mem::zeroed();
+
         while RUNNING.load(Ordering::Relaxed) {
-            while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            watchdog::pulse(watchdog::MESSAGES);
+            // Bound each batch so a busy queue cannot starve the frame deadline.
+            for _ in 0..128 {
+                if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    break;
+                }
                 if msg.message == WM_QUIT {
                     RUNNING.store(false, Ordering::Relaxed);
                     break;
@@ -263,154 +264,90 @@ fn main() {
             }
 
             if TRAY_RECREATE_REQUESTED.swap(false, Ordering::Relaxed) {
+                surfaces.clear();
+                watchdog::pulse(watchdog::TRAY);
                 Shell_NotifyIconW(NIM_ADD, &nid);
             }
 
-            if DISPLAY_CHANGED.swap(false, Ordering::Relaxed) {
-                let new_vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                let new_vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                let new_vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-                let new_vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-                if new_vw > 1 && new_vh > 1 {
-                    let size_changed = new_vw != vw || new_vh != vh;
-                    let pos_changed = new_vx != vx || new_vy != vy;
-                    vx = new_vx;
-                    vy = new_vy;
-                    if size_changed {
-                        if let Ok(new_renderer) = OverlayRenderer::new(new_vw, new_vh) {
-                            renderer = new_renderer;
-                            vw = new_vw;
-                            vh = new_vh;
-                            snow_sys.resize(vw, vh, calc_flake_count(vw, vh));
-                        }
-                    }
-                    if size_changed || pos_changed {
-                        SetWindowPos(
-                            hwnd,
-                            ptr::null_mut(),
-                            vx,
-                            vy,
-                            vw,
-                            vh,
-                            SWP_NOACTIVATE
-                                | SWP_NOZORDER
-                                | SWP_NOSENDCHANGING
-                                | SWP_ASYNCWINDOWPOS,
-                        );
-                    }
-                    force_window_refresh = true;
-                }
-            }
-
+            let now = Instant::now();
             let snow_on = SNOW_ENABLED.load(Ordering::Relaxed);
             let frost_on = FROST_ENABLED.load(Ordering::Relaxed);
-            let paused = SESSION_LOCKED.load(Ordering::Relaxed)
+            if SESSION_LOCKED.load(Ordering::Relaxed)
                 || DISPLAY_OFF.load(Ordering::Relaxed)
                 || SYSTEM_SUSPENDED.load(Ordering::Relaxed)
                 || (!snow_on && !frost_on)
-                || vw <= 1
-                || vh <= 1;
-
-            quns_monitor.set_paused(paused);
-
-            if paused {
-                if !overlay_hidden {
-                    ShowWindow(hwnd, SW_HIDE);
-                    overlay_hidden = true;
-                }
-                last_tick = Instant::now();
-                force_window_refresh = true;
+            {
+                surfaces.clear();
+                tracker.reset(now);
+                last_tick = now;
                 wait_for_frame(idle_frame);
                 continue;
             }
 
-            let now = Instant::now();
-            let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
-            last_tick = now;
-            frame_counter += 1;
+            if DISPLAY_CHANGED.swap(false, Ordering::Relaxed) {
+                surfaces.clear();
+                tracker.reset(now);
+                desktop = desktop_rect();
+                let (w, h) = (desktop.width(), desktop.height());
+                if (w, h) != (snow_sys.width, snow_sys.height) {
+                    snow_sys.resize(w, h, calc_flake_count(w, h));
+                }
+                // Give mode changes and DWM restarts time to settle.
+                next_frame = next_frame.max(now + idle_frame);
+            }
+
+            // Receiving a message must not bypass frame pacing or a failed
+            // presentation's retry deadline.
+            if now < next_frame {
+                wait_for_frame(next_frame - now);
+                continue;
+            }
+            if desktop.width() <= 1 || desktop.height() <= 1 {
+                DISPLAY_CHANGED.store(true, Ordering::Relaxed);
+                continue;
+            }
+
+            watchdog::pulse(watchdog::FRAME);
+            let Some(snapshot) = tracker.poll(now, desktop) else {
+                surfaces.clear();
+                next_frame = now + Duration::from_millis(32);
+                continue;
+            };
+            if snapshot.visible_monitors.is_empty() {
+                surfaces.clear();
+                next_frame = now + Duration::from_millis(100);
+                continue;
+            }
 
             if CLEAR_REQUESTED.swap(false, Ordering::Relaxed) {
                 snow_sys.clear_snow();
             }
-
-            // Refresh window Z-order every 2nd frame (~18 Hz) or immediately after state changes
-            // to keep DWM ALPC load minimal while still tracking window drags smoothly.
-            if force_window_refresh || overlay_hidden || frame_counter % 2 == 0 {
-                cached_snapshot =
-                    collect_windows(hwnd, vx, vy, vw, vh, quns_monitor.state());
-                force_window_refresh = false;
-            }
-
-            if cached_snapshot.all_suppressed {
-                if !overlay_hidden {
-                    ShowWindow(hwnd, SW_HIDE);
-                    overlay_hidden = true;
-                }
-                let elapsed = now.elapsed();
-                if elapsed < idle_frame {
-                    wait_for_frame(idle_frame - elapsed);
-                }
-                continue;
-            }
-
-            snow_sys.update(dt, &cached_snapshot.windows, snow_on);
-            renderer.render(
-                &cached_snapshot.windows,
-                &cached_snapshot.suppressed_rects,
+            let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
+            last_tick = now;
+            snow_sys.update(dt, &snapshot.windows, snow_on);
+            let result = Surface::draw_all(
+                &mut surfaces,
+                desktop,
+                snapshot,
                 &snow_sys,
                 &frost_atlas,
                 snow_on,
                 frost_on,
             );
-            let presented = renderer.present(hwnd, vx, vy);
-
-            if !presented {
-                // DWM may be restarting, in a GPU TDR, or on a secure desktop (UAC).
-                // Back off instead of hammering UpdateLayeredWindow.
-                wait_for_frame(idle_frame);
-                continue;
-            }
-
-            if overlay_hidden {
-                ShowWindow(hwnd, SW_SHOWNA);
-                overlay_hidden = false;
-            }
-
-            // Periodically re-assert topmost ONLY if another non-shell window moved above us,
-            // using async/non-blocking flags so we never stall or fight Explorer/Start menu.
-            if frame_counter % 180 == 0
-                && cached_snapshot.suppressed_rects.is_empty()
-                && !MENU_OPEN.load(Ordering::Relaxed)
-            {
-                let prev_win = GetWindow(hwnd, GW_HWNDPREV);
-                if !prev_win.is_null() {
-                    let fg = GetForegroundWindow();
-                    let fg_is_shell = !fg.is_null() && is_shell_or_desktop_window(fg);
-                    if !fg_is_shell {
-                        SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE
-                                | SWP_NOSIZE
-                                | SWP_NOACTIVATE
-                                | SWP_NOSENDCHANGING
-                                | SWP_ASYNCWINDOWPOS,
-                        );
-                    }
-                }
-            }
-
-            let elapsed = now.elapsed();
-            if elapsed < target_frame {
-                wait_for_frame(target_frame - elapsed);
+            let finished = Instant::now();
+            if result.is_err() || finished.duration_since(now) >= idle_frame {
+                // Drop stale pixels and GDI resources on failure or severe stalls.
+                surfaces.clear();
+                tracker.reset(finished);
+                next_frame = finished + Duration::from_secs(1);
+            } else {
+                next_frame = (now + frame_interval(&snapshot.visible_monitors))
+                    .max(finished + Duration::from_millis(5));
             }
         }
 
-        quns_monitor.stop();
+        drop(surfaces);
+        drop(tracker);
         if let Some(u) = UPDATER.get() {
             u.stop();
         }
@@ -420,11 +357,12 @@ fn main() {
         if wts_registered {
             WTSUnRegisterSessionNotification(hwnd);
         }
+        watchdog::pulse(watchdog::TRAY);
         Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyWindow(hwnd);
         if !custom_icon.is_null() {
             DestroyIcon(custom_icon);
         }
-        DestroyWindow(hwnd);
     }
 }
 
@@ -530,7 +468,11 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_DESTROY => {
+        WM_TIMER if wparam == MENU_TIMER => {
+            watchdog::pulse(watchdog::TRAY);
+            0
+        }
+        WM_CLOSE | WM_DESTROY => {
             RUNNING.store(false, Ordering::Relaxed);
             PostQuitMessage(0);
             0
@@ -561,9 +503,24 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         MF_UNCHECKED
     };
 
-    AppendMenuW(menu, MF_STRING | snow_flag, ID_TRAY_SNOW, to_wide("Snow (Снег)").as_ptr());
-    AppendMenuW(menu, MF_STRING | frost_flag, ID_TRAY_FROST, to_wide("Frost (Иней)").as_ptr());
-    AppendMenuW(menu, MF_STRING, ID_TRAY_SHAKE, to_wide("Shake (Стряхнуть снег)").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING | snow_flag,
+        ID_TRAY_SNOW,
+        to_wide("Snow (Снег)").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | frost_flag,
+        ID_TRAY_FROST,
+        to_wide("Frost (Иней)").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_TRAY_SHAKE,
+        to_wide("Shake (Стряхнуть снег)").as_ptr(),
+    );
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
     if let Some(u) = UPDATER.get() {
@@ -595,12 +552,29 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     }
 
-    AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, to_wide("Exit (Выход)").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_TRAY_EXIT,
+        to_wide("Exit (Выход)").as_ptr(),
+    );
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     SetForegroundWindow(hwnd);
-    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, ptr::null());
+    // TrackPopupMenu runs a nested message loop while the user is deciding.
+    if SetTimer(hwnd, MENU_TIMER, 500, None) != 0 {
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
+        KillTimer(hwnd, MENU_TIMER);
+    }
     // Per MSDN KB135788, post WM_NULL so the next menu dismissal works reliably
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);

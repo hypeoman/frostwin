@@ -56,9 +56,7 @@ impl SnowSystem {
 
     pub fn clear_snow(&mut self) {
         for state in self.drifts.values_mut() {
-            for h in &mut state.heights {
-                *h = 0.0;
-            }
+            state.heights.fill(0.0);
             state.frost_level = 0.0;
         }
     }
@@ -118,7 +116,7 @@ impl SnowSystem {
             entry.last_rect = win.rect;
 
             // Gentle avalanche / smoothing pass so snowdrifts look pillowy and natural
-            if self.frame % 3 == 0 && entry.heights.len() >= 3 {
+            if self.frame.is_multiple_of(3) && entry.heights.len() >= 3 {
                 for i in 1..entry.heights.len() - 1 {
                     let avg = (entry.heights[i - 1] + entry.heights[i] * 2.0 + entry.heights[i + 1])
                         * 0.25;
