@@ -23,8 +23,8 @@ Right-click the snowflake icon in the Windows system tray to access the menu:
 | **Snow** | Toggle falling snow and snowdrifts |
 | **Frost** | Toggle procedural frost crystals on window corners |
 | **Shake** | Clear all current snowdrifts immediately |
-| **Auto-update** | Toggle automatic background update checks (hourly) |
-| **Check updates** / **Update to vX.Y.Z** | Manually check for updates or download and install an available release |
+| **Auto-update** | Check for updates shortly after startup and then hourly. Install new releases automatically |
+| **Check and update** | Check now and install a newer release in one click, even with Auto-update off |
 | **Exit** | Close FrostWin |
 
 Your **Snow**, **Frost**, and **Auto-update** choices are automatically saved to `%APPDATA%\FrostWin\settings.ini` and restored on restart.
@@ -43,6 +43,15 @@ Download the latest release from the [Releases](https://github.com/hypeoman/fros
 - **Portable (`frostwin-<version>-x64-portable.zip`)** — Extract anywhere and run `frostwin.exe`. No installation required.
 
 SHA-256 checksums are included in `SHA256SUMS.txt` with every release.
+
+## Updates
+
+FrostWin keeps running while it downloads the release and checks the package against `SHA256SUMS.txt`. It then briefly exits, updates and returns to the tray. Both update modes use the Windows copies of `curl.exe` and Windows PowerShell.
+
+- **Installed copies** use the silent installer in the original folder. Shortcuts and startup preferences are left alone. Windows may request administrator approval for an all-users installation.
+- **Portable copies** replace only the running executable. The folder must be writable. If the replacement fails to launch, FrostWin restores the previous executable.
+
+If a check or download fails, use **Update failed — retry** in the tray menu. Turning off **Auto-update** before installation cancels a pending automatic update.
 
 ## Building from Source
 

@@ -12,7 +12,7 @@ mod watchdog;
 
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
@@ -28,15 +28,16 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DisableProcessWindowsGhosting, DispatchMessageW, GetCursorPos, GetSystemMetrics,
     KillTimer, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
-    TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, IDI_APPLICATION, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PBT_APMRESUMEAUTOMATIC,
+    TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, IDI_APPLICATION, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, QS_ALLINPUT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
@@ -80,7 +81,11 @@ static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 static TRAY_RECREATE_REQUESTED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-static UPDATER: OnceLock<Updater> = OnceLock::new();
+static UPDATER: OnceLock<Mutex<Updater>> = OnceLock::new();
+
+fn updater() -> MutexGuard<'static, Updater> {
+    UPDATER.get().unwrap().lock().unwrap()
+}
 
 fn guid_eq(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
@@ -98,7 +103,7 @@ fn save_settings() {
     settings::Settings {
         snow: SNOW_ENABLED.load(Ordering::Relaxed),
         frost: FROST_ENABLED.load(Ordering::Relaxed),
-        auto_update: UPDATER.get().map(|u| u.is_auto_enabled()).unwrap_or(true),
+        auto_update: updater().auto_enabled,
     }
     .save();
 }
@@ -135,6 +140,7 @@ fn main() {
         let cfg = settings::Settings::load();
         SNOW_ENABLED.store(cfg.snow, Ordering::Relaxed);
         FROST_ENABLED.store(cfg.frost, Ordering::Relaxed);
+        let _ = UPDATER.set(Mutex::new(Updater::new(cfg.auto_update)));
 
         // Per-Monitor V2 DPI awareness so window rects match physical pixels 1:1
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -230,7 +236,6 @@ fn main() {
         watchdog::pulse(watchdog::TRAY);
         Shell_NotifyIconW(NIM_ADD, &nid);
 
-        let _ = UPDATER.set(Updater::new(cfg.auto_update));
         let frost_atlas = FrostAtlas::generate();
         let mut desktop = desktop_rect();
         let mut snow_sys = SnowSystem::new(
@@ -242,6 +247,7 @@ fn main() {
         let mut surfaces = Vec::new();
         let mut last_tick = Instant::now();
         let mut next_frame = last_tick;
+        let mut next_update_poll = last_tick;
         let idle_frame = Duration::from_millis(200);
         let mut msg: MSG = std::mem::zeroed();
 
@@ -270,6 +276,17 @@ fn main() {
             }
 
             let now = Instant::now();
+            if now >= next_update_poll {
+                next_update_poll = now + Duration::from_millis(500);
+                let action = updater().poll();
+                match action {
+                    updater::Action::Restart => break,
+                    updater::Action::Current | updater::Action::Failed => {
+                        notify_update(hwnd, action == updater::Action::Failed);
+                    }
+                    updater::Action::None => {}
+                }
+            }
             let snow_on = SNOW_ENABLED.load(Ordering::Relaxed);
             let frost_on = FROST_ENABLED.load(Ordering::Relaxed);
             if SESSION_LOCKED.load(Ordering::Relaxed)
@@ -348,9 +365,6 @@ fn main() {
 
         drop(surfaces);
         drop(tracker);
-        if let Some(u) = UPDATER.get() {
-            u.stop();
-        }
         if power_notify != 0 {
             UnregisterPowerSettingNotification(power_notify);
         }
@@ -364,6 +378,25 @@ fn main() {
             DestroyIcon(custom_icon);
         }
     }
+}
+
+unsafe fn notify_update(hwnd: HWND, failed: bool) {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_NOSOUND | if failed { NIIF_WARNING } else { NIIF_INFO };
+    let message = if failed {
+        "Update failed. Try again from the tray menu.\nНе удалось обновить FrostWin. Повторите попытку через меню в трее."
+    } else {
+        "FrostWin is up to date.\nУстановлена последняя версия FrostWin."
+    };
+    let title = to_wide("FrostWin");
+    let info = to_wide(message);
+    nid.szInfoTitle[..title.len()].copy_from_slice(&title);
+    nid.szInfo[..info.len()].copy_from_slice(&info);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -446,19 +479,11 @@ unsafe extern "system" fn wnd_proc(
                     CLEAR_REQUESTED.store(true, Ordering::Relaxed);
                 }
                 ID_TRAY_AUTO_UPDATE => {
-                    if let Some(u) = UPDATER.get() {
-                        u.toggle_auto();
-                        save_settings();
-                    }
+                    updater().toggle_auto();
+                    save_settings();
                 }
                 ID_TRAY_UPDATE_ACTION => {
-                    if let Some(u) = UPDATER.get() {
-                        if let Some(info) = u.available_update() {
-                            u.start_update(info);
-                        } else if !u.is_checking() {
-                            u.request_manual_check();
-                        }
-                    }
+                    updater().start(true);
                 }
                 ID_TRAY_EXIT => {
                     RUNNING.store(false, Ordering::Relaxed);
@@ -523,34 +548,28 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
-    if let Some(u) = UPDATER.get() {
-        let auto_flag = if u.is_auto_enabled() {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-        AppendMenuW(
-            menu,
-            MF_STRING | auto_flag,
-            ID_TRAY_AUTO_UPDATE,
-            to_wide("Auto-update (Автообновление)").as_ptr(),
-        );
-
-        let action_label = if let Some(info) = u.available_update() {
-            format!("Update to v{} (Обновить)", info.version)
-        } else if u.is_checking() {
-            "Checking updates... (Проверка...)".to_string()
-        } else {
-            format!("Check updates (v{})", updater::CURRENT_VERSION)
-        };
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_TRAY_UPDATE_ACTION,
-            to_wide(&action_label).as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-    }
+    let (auto_enabled, (action_label, busy)) = {
+        let u = updater();
+        (u.auto_enabled, u.menu_item())
+    };
+    AppendMenuW(
+        menu,
+        MF_STRING
+            | if auto_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_AUTO_UPDATE,
+        to_wide("Auto-update (Автообновление)").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | if busy { MF_GRAYED } else { 0 },
+        ID_TRAY_UPDATE_ACTION,
+        to_wide(&action_label).as_ptr(),
+    );
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
     AppendMenuW(
         menu,
