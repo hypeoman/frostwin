@@ -1,105 +1,50 @@
-use std::ffi::c_void;
-use std::ptr;
+/// Render the tray and executable icon as top-down, straight-alpha BGRA pixels.
+pub fn render(s: usize) -> Vec<u32> {
+    let mut pixels = vec![0; s * s];
+    let inv_size = 1.0 / s as f32;
 
-use windows_sys::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON,
-};
+    // 2x2 supersampling per pixel for silky-smooth anti-aliased edges
+    for py in 0..s {
+        for px in 0..s {
+            let mut acc_r = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_b = 0.0f32;
+            let mut acc_a = 0.0f32;
 
-/// Creates a crisp, 2x-supersampled 32-bit ARGB icy snowflake HICON for the tray & window.
-pub fn create_snowflake_icon() -> HICON {
-    unsafe {
-        let size = GetSystemMetrics(SM_CXSMICON).max(32);
-        let s = size as usize;
-
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = size;
-        bmi.bmiHeader.biHeight = -size; // top-down
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        let screen_dc = GetDC(ptr::null_mut());
-        let mut bits_ptr: *mut c_void = ptr::null_mut();
-        let hbm_color = CreateDIBSection(
-            screen_dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            ptr::null_mut(),
-            0,
-        );
-        ReleaseDC(ptr::null_mut(), screen_dc);
-
-        if hbm_color.is_null() || bits_ptr.is_null() {
-            return ptr::null_mut();
-        }
-
-        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, s * s);
-        let inv_size = 1.0 / size as f32;
-
-        // 2x2 supersampling per pixel for silky-smooth anti-aliased edges
-        for py in 0..s {
-            for px in 0..s {
-                let mut acc_r = 0.0f32;
-                let mut acc_g = 0.0f32;
-                let mut acc_b = 0.0f32;
-                let mut acc_a = 0.0f32;
-
-                for sy in 0..2 {
-                    for sx in 0..2 {
-                        let u = ((px as f32 + (sx as f32 + 0.5) * 0.5) * inv_size) * 2.0 - 1.0;
-                        let v = ((py as f32 + (sy as f32 + 0.5) * 0.5) * inv_size) * 2.0 - 1.0;
-                        let (r, g, b, a) = sample_icon(u, v);
-                        // Accumulate premultiplied for proper filtering
-                        acc_r += r * a;
-                        acc_g += g * a;
-                        acc_b += b * a;
-                        acc_a += a;
-                    }
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let u = ((px as f32 + (sx as f32 + 0.5) * 0.5) * inv_size) * 2.0 - 1.0;
+                    let v = ((py as f32 + (sy as f32 + 0.5) * 0.5) * inv_size) * 2.0 - 1.0;
+                    let (r, g, b, a) = sample_icon(u, v);
+                    // Accumulate premultiplied for proper filtering
+                    acc_r += r * a;
+                    acc_g += g * a;
+                    acc_b += b * a;
+                    acc_a += a;
                 }
-
-                let a = (acc_a * 0.25).clamp(0.0, 1.0);
-                let (r, g, b) = if a > 0.001 {
-                    (
-                        (acc_r * 0.25 / a).clamp(0.0, 1.0),
-                        (acc_g * 0.25 / a).clamp(0.0, 1.0),
-                        (acc_b * 0.25 / a).clamp(0.0, 1.0),
-                    )
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-
-                // Windows 32-bit HICON expects BGRA (straight alpha)
-                let a8 = (a * 255.0).round() as u32;
-                let r8 = (r * 255.0).round() as u32;
-                let g8 = (g * 255.0).round() as u32;
-                let b8 = (b * 255.0).round() as u32;
-                pixels[py * s + px] = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
             }
-        }
 
-        // Empty 1bpp AND mask (alpha channel in hbmColor controls transparency)
-        let hbm_mask = CreateBitmap(size, size, 1, 1, ptr::null());
-        let icon_info = ICONINFO {
-            fIcon: 1,
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
-        };
+            let a = (acc_a * 0.25).clamp(0.0, 1.0);
+            let (r, g, b) = if a > 0.001 {
+                (
+                    (acc_r * 0.25 / a).clamp(0.0, 1.0),
+                    (acc_g * 0.25 / a).clamp(0.0, 1.0),
+                    (acc_b * 0.25 / a).clamp(0.0, 1.0),
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
 
-        let hicon = CreateIconIndirect(&icon_info);
-        DeleteObject(hbm_color as HGDIOBJ);
-        if !hbm_mask.is_null() {
-            DeleteObject(hbm_mask as HGDIOBJ);
+            // Windows 32-bit HICON expects BGRA (straight alpha)
+            let a8 = (a * 255.0).round() as u32;
+            let r8 = (r * 255.0).round() as u32;
+            let g8 = (g * 255.0).round() as u32;
+            let b8 = (b * 255.0).round() as u32;
+            pixels[py * s + px] = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
         }
-        hicon
     }
+
+    pixels
 }
 
 /// Evaluates an icy circular badge + crisp 6-pointed crystalline snowflake in [-1, 1]^2.

@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
 
 mod frost;
-mod icon;
 mod renderer;
 mod rng;
 mod settings;
@@ -32,9 +31,9 @@ use windows_sys::Win32::UI::Shell::{
     NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DisableProcessWindowsGhosting, DispatchMessageW, GetCursorPos, GetSystemMetrics,
-    KillTimer, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DisableProcessWindowsGhosting, DispatchMessageW, GetCursorPos, GetSystemMetrics, KillTimer,
+    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
     TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, IDI_APPLICATION, MF_CHECKED, MF_GRAYED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MWMO_INPUTAVAILABLE, PBT_APMRESUMEAUTOMATIC,
@@ -160,7 +159,8 @@ fn main() {
             Ordering::Relaxed,
         );
 
-        let custom_icon = icon::create_snowflake_icon();
+        // Resource 1 is the executable's icon group. LoadIconW returns shared handles.
+        let custom_icon = LoadIconW(hinstance, ptr::without_provenance(1));
         let tray_icon = if custom_icon.is_null() {
             LoadIconW(ptr::null_mut(), IDI_APPLICATION)
         } else {
@@ -181,9 +181,6 @@ fn main() {
         };
 
         if RegisterClassW(&wc) == 0 {
-            if !custom_icon.is_null() {
-                DestroyIcon(custom_icon);
-            }
             return;
         }
 
@@ -205,9 +202,6 @@ fn main() {
         );
 
         if hwnd.is_null() {
-            if !custom_icon.is_null() {
-                DestroyIcon(custom_icon);
-            }
             return;
         }
 
@@ -374,9 +368,6 @@ fn main() {
         watchdog::pulse(watchdog::TRAY);
         Shell_NotifyIconW(NIM_DELETE, &nid);
         DestroyWindow(hwnd);
-        if !custom_icon.is_null() {
-            DestroyIcon(custom_icon);
-        }
     }
 }
 
